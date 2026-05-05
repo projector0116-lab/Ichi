@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Toyota Style Auto-Night Tracker</title>
+    
+    <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
+    <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
+
+    <style>
+        :root { --nav-blue: #4255ff; --bg-ui: rgba(255, 255, 255, 0.96); --text-main: #111; }
+        body.night-mode { --bg-ui: rgba(25, 28, 35, 0.98); --text-main: #ffffff; background-color: #000; }
+        body, html { margin: 0; padding: 0; height: 100%; width: 100%; background: #ffffff; overflow: hidden; font-family: -apple-system, sans-serif; }
+        #map { height: 100%; width: 100%; position: absolute; top: 0; bottom: 0; }
+
+        /* 自車マーク再現 */
+        .nav-marker { width: 80px; height: 80px; display: flex; align-items: center; justify-content: center; position: relative; }
+        .nav-haze { position: absolute; width: 55px; height: 55px; background: rgba(255, 255, 255, 0.75); border-radius: 50%; z-index: 1; box-shadow: 0 0 15px rgba(255,255,255,0.4); }
+        .nav-arrow { position: relative; width: 32px; height: 32px; z-index: 2; }
+        .nav-arrow svg { width: 100%; height: 100%; filter: drop-shadow(0 3px 5px rgba(0,0,0,0.35)); }
+
+        /* ヌルヌル設定 */
+        .maplibregl-marker { transition: transform 1.2s linear !important; will-change: transform; }
+
+        /* UIパネル */
+        #ui {
+            position: absolute; top: 15px; left: 50%; transform: translateX(-50%);
+            width: 92%; max-width: 440px; background: var(--bg-ui); backdrop-filter: blur(15px);
+            padding: 18px 0; border-radius: 28px; display: grid; grid-template-columns: repeat(3, 1fr);
+            box-shadow: 0 10px 30px rgba(0,0,0,0.15); z-index: 100; transition: background 0.5s;
+        }
+        .info-box { text-align: center; border-right: 1px solid rgba(128,128,128,0.15); }
+        .info-box:last-child { border-right: none; }
+        .label { font-size: 0.6rem; color: #888; font-weight: 800; }
+        .val { font-size: 1.8rem; font-weight: 900; color: var(--text-main); display: block; line-height: 1.1; }
+
+        .side-controls { position: absolute; right: 20px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 15px; z-index: 100; }
+        .circle-btn { width: 60px; height: 60px; background: var(--bg-ui); border-radius: 50%; border: none; font-size: 1.8rem; color: var(--text-main); cursor: pointer; box-shadow: 0 6px 20px rgba(0,0,0,0.15); display: flex; align-items: center; justify-content: center; }
+        .circle-btn svg { width: 26px; height: 26px; fill: var(--text-main); }
+
+        .controls { position: absolute; bottom: 40px; width: 100%; display: flex; justify-content: center; gap: 20px; z-index: 100; }
+        .btn { padding: 18px 0; width: 140px; border-radius: 50px; font-size: 1.1rem; font-weight: 900; border: none; box-shadow: 0 10px 30px rgba(0,0,0,0.15); cursor: pointer; color: white; transition: 0.2s; }
+        #start-btn { background: var(--nav-blue); }
+        #stop-btn { background: #ff1a1a; display: none; }
+        #clear-btn { background: #444; }
+
+        #auto-status { position: absolute; top: 95px; width: 100%; text-align: center; font-size: 0.6rem; color: #888; font-weight: bold; z-index: 100; text-transform: uppercase; letter-spacing: 1px; }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <div class="info-box"><div class="label">SPEED</div><span class="val" id="spd">0</span><span style="font-size:0.6rem;color:#888;">km/h</span></div>
+    <div class="info-box"><div class="label">DISTANCE</div><span class="val" id="dist">0.00</span><span style="font-size:0.6rem;color:#888;">km</span></div>
+    <div class="info-box"><div class="label">MAX</div><span class="val" id="max">0</span><span style="font-size:0.6rem;color:#888;">km/h</span></div>
+</div>
+
+<div id="auto-status">Automatic Day/Night Detection</div>
+
+<div class="side-controls">
+    <button class="circle-btn" onclick="map.zoomIn()">＋</button>
+    <button class="circle-btn" onclick="map.zoomOut()">－</button>
+    <button class="circle-btn" id="theme-btn" onclick="manualThemeSwitch()">🌓</button>
+</div>
+
+<div class="controls">
+    <button id="clear-btn" class="btn" onclick="clearData()">CLEAR</button>
+    <button id="start-btn" class="btn" onclick="startTracking()">START</button>
+    <button id="stop-btn" class="btn" onclick="stopTracking()">STOP</button>
+</div>
+
+<div id="map"></div>
+
+<script>
+    let map, marker, markerEl;
+    let points = [], totalDist = 0, maxSpd = 0, watchId = null;
+    let currentLng = 139.7671, currentLat = 35.6812, currentHeading = 0, currentSpeedMS = 0;
+    let lastGpsTime = 0, tunnelTimer = null;
+
+    const styles = {
+        light: 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
+        dark: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json'
+    };
+
+    function init() {
+        // 現在の時刻から自動判定（18時〜6時を夜とする）
+        const hour = new Date().getHours();
+        const isNight = (hour >= 18 || hour < 6);
+        if (isNight) document.body.classList.add('night-mode');
+
+        map = new maplibregl.Map({
+            container: 'map',
+            style: isNight ? styles.dark : styles.light,
+            center: [currentLng, currentLat],
+            zoom: 17,
+            pitch: 60,
+            antialias: true
+        });
+
+        markerEl = document.createElement('div');
+        markerEl.className = 'nav-marker';
+        markerEl.innerHTML = `<div class="nav-haze"></div><div class="nav-arrow"><svg viewBox="0 0 100 100"><path d="M50 5 L100 95 L50 72 L0 95 Z" fill="#4255ff" stroke="white" stroke-width="4"/></svg></div>`;
+        
+        marker = new maplibregl.Marker({ element: markerEl, rotationAlignment: 'viewport' })
+            .setLngLat([currentLng, currentLat])
+            .addTo(map);
+
+        // スタイルがロードされるたびに線を再構築する（夜間切り替え対策）
+        map.on('style.load', () => {
+            addRouteLayer();
+        });
+
+        loadSavedData();
+    }
+
+    function addRouteLayer() {
+        if (!map.getSource('route')) {
+            map.addSource('route', { 'type': 'geojson', 'data': { 'type': 'Feature', 'geometry': { 'type': 'LineString', 'coordinates': points } } });
+        }
+        if (!map.getLayer('route')) {
+            map.addLayer({
+                'id': 'route', 'type': 'line', 'source': 'route',
+                'layout': { 'line-join': 'round', 'line-cap': 'round' },
+                'paint': { 'line-color': '#4255ff', 'line-width': 14, 'line-opacity': 1.0 }
+            });
+        }
+    }
+
+    async function snapToRoadCenter(lng, lat) {
+        try {
+            const res = await fetch(`https://router.project-osrm.org/nearest/v1/driving/${lng},${lat}?number=1`);
+            const data = await res.json();
+            if (data.waypoints && data.waypoints.length > 0) {
+                return data.waypoints[0].location; // 道路の中心座標
+            }
+        } catch (e) {}
+        return [lng, lat];
+    }
+
+    async function startTracking() {
+        document.getElementById('start-btn').style.display = 'none';
+        document.getElementById('stop-btn').style.display = 'inline-block';
+        if ('wakeLock' in navigator) await navigator.wakeLock.request('screen').catch(()=>{});
+
+        // 推定走行（トンネル）
+        tunnelTimer = setInterval(() => {
+            const now = Date.now();
+            if (lastGpsTime > 0 && now - lastGpsTime > 2500 && currentSpeedMS > 2) {
+                predictMovement();
+            }
+        }, 1000);
+
+        watchId = navigator.geolocation.watchPosition(async (p) => {
+            lastGpsTime = Date.now();
+            const lng = p.coords.longitude, lat = p.coords.latitude;
+            const spd = Math.round((p.coords.speed || 0) * 3.6);
+            currentSpeedMS = p.coords.speed || 0;
+
+            if (p.coords.heading !== null) currentHeading = p.coords.heading;
+            else if (points.length > 0) {
+                const last = points[points.length - 1];
+                currentHeading = (Math.atan2(lng - last[0], lat - last[1]) * 180 / Math.PI + 360) % 360;
+            }
+
+            // 道路の真ん中に吸い付く
+            const snappedPos = await snapToRoadCenter(lng, lat);
+            updateAll(snappedPos, spd);
+        }, null, { enableHighAccuracy: true });
+    }
+
+    function predictMovement() {
+        const headRad = currentHeading * Math.PI / 180;
+        const R = 6378137;
+        const dLat = (currentSpeedMS * Math.cos(headRad)) / R * (180 / Math.PI);
+        const dLng = (currentSpeedMS * Math.sin(headRad)) / (R * Math.cos(currentLat * Math.PI / 180)) * (180 / Math.PI);
+        updateAll([currentLng + dLng, currentLat + dLat], Math.round(currentSpeedMS * 3.6));
+    }
+
+    function updateAll(pos, spd) {
+        currentLng = pos[0]; currentLat = pos[1];
+        marker.setLngLat(pos);
+        map.easeTo({ center: pos, bearing: currentHeading, duration: 1100, easing: (t) => t });
+        
+        document.getElementById('spd').innerText = spd;
+        if (spd > maxSpd) maxSpd = spd;
+        document.getElementById('max').innerText = maxSpd;
+
+        if (points.length > 0) {
+            const last = points[points.length - 1];
+            const d = getDistance(last[0], last[1], pos[0], pos[1]);
+            if (d > 3) {
+                totalDist += d;
+                points.push(pos);
+                document.getElementById('dist').innerText = (totalDist / 1000).toFixed(2);
+                const source = map.getSource('route');
+                if (source) source.setData({ 'type': 'Feature', 'geometry': { 'type': 'LineString', 'coordinates': points } });
+                saveData();
+            }
+        } else {
+            points.push(pos);
+            map.setZoom(17.5);
+        }
+    }
+
+    function manualThemeSwitch() {
+        document.body.classList.toggle('night-mode');
+        const isNight = document.body.classList.contains('night-mode');
+        map.setStyle(isNight ? styles.dark : styles.light);
+    }
+
+    function getDistance(lng1, lat1, lng2, lat2) {
+        const dLat = (lat2-lat1)*Math.PI/180, dLng = (lng2-lng1)*Math.PI/180;
+        const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLng/2)**2;
+        return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+    }
+
+    function stopTracking() {
+        if (watchId) navigator.geolocation.clearWatch(watchId);
+        clearInterval(tunnelTimer);
+        document.getElementById('start-btn').style.display = 'inline-block';
+        document.getElementById('stop-btn').style.display = 'none';
+    }
+
+    function clearData() { if (confirm("全リセットしますか？")) { localStorage.clear(); location.reload(); } }
+    function saveData() { localStorage.setItem('pts_final', JSON.stringify(points)); localStorage.setItem('dst_final', totalDist); localStorage.setItem('max_final', maxSpd); }
+    function loadSavedData() {
+        const saved = localStorage.getItem('pts_final');
+        if (saved) {
+            points = JSON.parse(saved); totalDist = parseFloat(localStorage.getItem('dst_final')) || 0; maxSpd = parseFloat(localStorage.getItem('max_final')) || 0;
+            if (points.length > 0) {
+                const last = points[points.length-1];
+                currentLng = last[0]; currentLat = last[1];
+                marker.setLngLat(last); map.setCenter(last);
+                document.getElementById('dist').innerText = (totalDist / 1000).toFixed(2);
+                document.getElementById('max').innerText = maxSpd;
+            }
+        }
+    }
+    window.onload = init;
+</script>
+</body>
+</html>
